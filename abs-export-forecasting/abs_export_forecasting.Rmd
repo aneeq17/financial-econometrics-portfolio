@@ -1,0 +1,175 @@
+---
+title: "Forecasting an ABS monthly export series with ETS and STL-ARIMA"
+author: "Aneeq Mohamed"
+date: "2026-04-09"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, 
+                      message = FALSE, fig.width = 6.5)
+library(tidyverse)
+library(fpp3)
+library(readabs)
+```
+```{r data-load}
+data_full <- read_abs("5368.0", tables = "12a", 
+                      release_date = "2026-01-01") %>%
+  filter(!(`series_id` == "A1827878A")) %>%
+  mutate(Month = yearmonth(date)) %>%
+  as_tsibble(
+    index = Month,
+    key = c(series_id)
+  )
+
+myseries <- data_full %>%
+  filter(series_id == "A1827876W") %>%
+  filter_index("2010" ~.)
+
+# Series: exports of special transactions and commodities not classified by kind
+list(myseries$series_id[1])
+myseries$series[1]
+```
+## 1. Exploring the series
+
+```{r part1-timeplot}
+myseries %>%
+  autoplot(value) +
+  labs(
+    y = "$ Millions",
+    x = "Month",
+    title = str_wrap(substr(myseries$series[1], 1,
+                    nchar(myseries$series[1]) - 1), 70),
+     subtitle = "Figure 1"
+  )
+```
+
+Figure 1 shows the monthly export value of special transactions and commodities not classified by kind, from January 2010 to late 2025. The first thing that stands out is how irregular the series is — values jump around considerably from month to month with no smooth underlying pattern. For most of the 2010 to 2020 period the series hovers around $100 million without any clear upward or downward trend, though there is a lot of noise around that level. One obvious outlier is around October 2016, where exports spike to nearly $195 million before dropping back sharply the following month. This kind of sudden spike followed by immediate reversion is typical of a one-off irregular transaction — possibly a large government or defence-related shipment that gets captured under this residual SITC category because it does not fit neatly elsewhere.
+The more significant change comes after 2021, where the series enters a sustained decline. Average values fall from around $120 million pre-2021 to roughly $40 million by 2024 — a drop of approximately 67%. This is not just increased volatility; it is a genuine structural shift to a lower level. A likely contributor is the winding down of COVID-related government transactions and humanitarian shipments that temporarily elevated values in 2020–2021, after which these flows stopped being recorded. According to ABS methodology, SITC category 93 captures goods that cannot be classified elsewhere, including returned goods, low-value consignments, and certain government transactions (ABS, 2024), so any change in what qualifies for this category would directly affect the series level.
+
+
+
+
+```{r part1-subseries}
+myseries %>%
+  gg_subseries(value) +
+  labs(
+    y = "$ Millions",
+    x = "Month",
+    title = "Figure 2: Subseries Plot - Special Transactions and Commodities"
+  )
+```
+Figure 2 breaks the data down by calendar month, with the blue horizontal line in each panel showing that month's average across all years. What is immediately clear is that the monthly averages are all very similar — ranging from roughly $85 million in January to around $110 million in March  meaning no particular month is consistently higher or lower than the rest. This tells us there is no meaningful seasonal pattern in this series. Unlike something like agricultural exports where harvest timing would create predictable monthly peaks, special transactions have no reason to follow a calendar rhythm because they are by nature irregular and one-off.
+The within-panel spread is also notable — in every month, individual observations scatter widely above and below the mean. This confirms that most of the variation in this series comes from irregular, unpredictable events rather than any systematic seasonal component.
+
+
+
+
+```{r part1-acf}
+myseries %>%
+  ACF(value) %>%
+  autoplot() +
+  labs(
+    title = "Figure 3: ACF - Special Transactions and Commodities"
+  )
+```
+Figure 3 shows the autocorrelation function out to around lag 24. Almost every bar exceeds the significance bounds (shown by the blue dashed lines), and the pattern of autocorrelations decays slowly rather than dropping off quickly. This slow decay is a classic sign that the series has either a trend or a persistent level shift — values in one month are strongly correlated with values many months earlier, which would not be the case if the series had no memory. Crucially, there are no spikes at lag 12 or lag 24, which is where you would expect to see bumps if there were an annual seasonal pattern. This is consistent with the subseries plot, which also showed no seasonality.
+
+Taken together, the three plots paint a clear picture. This series is dominated by irregular variation and a structural level shift around 2021, with no meaningful trend or seasonal pattern. The pre-2021 period fluctuates noisily around a stable mean, while the post-2021 period reflects a fundamentally lower level of activity. The persistent autocorrelation visible in the ACF suggests that once the level shifts, it stays shifted rather than reverting quickly. This makes the series challenging to forecast — there is no seasonal cycle to model and no smooth trend to project forward. The aim of the modelling sections is therefore to find models flexible enough to handle this kind of irregular, structurally shifting series.
+
+## 2. Train/test split (pre-2020 training)
+
+```{r part2a-split}
+# Create training dataset - observations before 2020
+myseries_train <- myseries %>%
+  filter_index(~ "2019 Dec")
+
+# Plot both training and full series together to verify the split
+autoplot(myseries, value) +
+  autolayer(myseries_train, value, colour = "blue") +
+  labs(
+    title = "Figure 4: Training and Full Data Series",
+    subtitle = "Blue = training data (pre-2020), Black = full series",
+    y = "$ Millions",
+    x = "Month"
+  )
+```
+Figure 4 confirms the training and test split has been applied correctly. The training dataset (shown in blue) covers January 2010 to December 2019, comprising 120 monthly observations. The test dataset (shown in black) runs from January 2020 to the end of the sample, covering approximately 72 observations. The blue portion ends cleanly at the end of 2019 with no overlap into the test period.
+It is worth noting that the test period begins immediately before the structural decline identified in Section 1. The training data shows the series oscillating around roughly $100 million, while the test period captures both the temporary spike in 2020–2021 and the subsequent sharp fall to around $30 million by 2024. This means the models will be trained on a relatively stable, high-volatility series and then tested on a period containing a dramatic structural break — a genuinely demanding forecasting environment that will reveal whether either model can adapt to regime changes it has never seen.
+
+## 3. Fitting ETS and STL-ARIMA
+
+```{r part2b-fit}
+# Fit both models to training data
+fit <- myseries_train %>%
+  model(
+    ETS = ETS(value),
+    STL_ARIMA = decomposition_model(
+      STL(value, robust = TRUE),
+      ARIMA(season_adjust ~ PDQ(0,0,0), approximation = FALSE)
+    )
+  )
+
+# Display model details
+fit %>% select(ETS) %>% report()
+fit %>% select(STL_ARIMA) %>% report()
+```
+
+R selected ETS(M,A,M) for the training data. The three components tell us how the model handles each element of the series. The first M indicates multiplicative errors, meaning the random fluctuations in the series scale proportionally with the level — when exports are high, the noise around them is larger in absolute terms. The A indicates an additive trend, so the model assumes the level shifts by a roughly constant amount each period. The second M indicates multiplicative seasonality, meaning seasonal effects are also proportional to the level rather than fixed in size.
+Looking at the smoothing parameters, alpha is estimated at 0.53, which is a moderate to high value. This means the model places substantial weight on recent observations when updating its estimate of the current level, allowing it to adapt fairly quickly to changes. By contrast, both beta (0.0001) and gamma (0.0001) are essentially zero. Beta controls how quickly the trend estimate updates — a value near zero means the trend is treated as almost completely fixed across the training period and barely responds to new data. Gamma controls how quickly the seasonal pattern updates — again near zero means the seasonal factors are treated as stable throughout. The AIC for this model is 1284.7.
+
+The STL-ARIMA model works in two stages. First, STL decomposes the training series into a seasonally adjusted component and a seasonal component. The seasonal component is then modelled using a seasonal naïve (SNAIVE) model, which simply carries forward the previous year's seasonal pattern unchanged. The seasonally adjusted component — which contains the trend and irregular variation — is modelled separately using ARIMA.
+R selected ARIMA(1,0,1) with mean for the seasonally adjusted component. The AR(1) term has a coefficient of 0.865, which is high and positive, confirming the strong persistence visible in the ACF plot from Section 1 — each month's value is heavily influenced by the previous month's value. The MA(1) coefficient of -0.431 adjusts for the previous period's forecast error. The I(0) — no differencing — indicates R judged the seasonally adjusted series to be stationary, consistent with the series oscillating around a level rather than trending strongly. The estimated mean of 15.12 captures the average level of the seasonally adjusted series. The AIC for the ARIMA component is 1031.3.
+
+It is worth noting that the ETS model selected multiplicative seasonality despite the subseries plot in Section 1 suggesting seasonality is weak and irregular in this series. This may reflect the model attempting to capture some of the month-to-month variation as seasonal structure when it is actually just noise. The STL-ARIMA approach, which explicitly separates the seasonal and non-seasonal components before modelling, may be better suited to a series where the seasonal pattern is weak and the dominant feature is persistent autocorrelation — exactly what the ARIMA(1,0,1) specification captures through its high AR(1) coefficient.
+
+
+## 4. Accuracy on the training and test sets
+
+```{r part2c-accuracy}
+# Generate forecasts for the test period
+fc <- fit %>%
+  forecast(h = nrow(myseries) - nrow(myseries_train))
+
+# Accuracy on training data
+fit %>% accuracy()
+
+# Accuracy on test data
+fc %>% accuracy(myseries)
+```
+
+The training and test accuracy metrics for both models are shown in the tables above. On the training data, the two models perform almost identically — ETS achieves an RMSE of 17.50 and MAPE of 12.36%, while STL-ARIMA achieves an RMSE of 17.52 and MAPE of 12.74%. The differences are negligible and provide no basis for preferring one model over the other based on in-sample fit alone.
+The test data tells a more revealing story. Both models deteriorate sharply, with RMSE rising to approximately 56 for both and MAPE exceeding 100% for both. A MAPE above 100% indicates that forecast errors are, on average, larger than the actual observed values — a sign of very poor out-of-sample performance. However this is not unexpected. As identified in Section 1, the test period contains a structural decline from around $100 million to $30 million that neither model could have anticipated from the training data alone. Both models were calibrated on a relatively stable, high-volatility series and are asked to forecast a fundamentally different regime — an inherently difficult task for any model.
+Between the two, STL-ARIMA is marginally preferred. It achieves a lower test RMSE (56.05 vs 56.70) and essentially identical MAPE (101.52% vs 101.57%). More importantly, the STL-ARIMA specification is conceptually better suited to this series. The ARIMA(1,0,1) component directly captures the strong month-to-month persistence identified in the ACF in Section 1, while the STL decomposition handles the seasonal component separately. By contrast, the ETS(M,A,M) model imposes multiplicative seasonality — an assumption that sits awkwardly with a series where the subseries plot showed no meaningful or consistent seasonal pattern across months. On both empirical and conceptual grounds, STL-ARIMA is the preferred model and will be used for the residual diagnostics and forecasting in Sections 5 and 6.
+
+## 5. Residual diagnostics
+
+```{r part2d-residuals}
+fit %>%
+  select(STL_ARIMA) %>%
+  gg_tsresiduals() +
+  labs(title = "Figure 5: Residual Diagnostics — STL-ARIMA Model")
+```
+
+The residual time plot shows innovation residuals fluctuating around zero throughout the training period from 2010 to 2019, with no obvious systematic trend or drift. This is encouraging — it suggests the model is not consistently over or underestimating in any particular direction. The variance appears broadly stable across most of the period, though a prominent spike of approximately +75 is visible around late 2016, followed by a corresponding negative dip. This corresponds directly to the outlier identified in the time plot in Section 1, where a one-off large transaction temporarily elevated exports to nearly $195 million before reverting. The model treats this as an unexplained shock, which is appropriate given its irregular nature.
+The ACF plot shows that most autocorrelations fall within the 95% significance bounds, indicating the ARIMA(1,0,1) specification has successfully removed most of the autocorrelation structure from the residuals. This is a meaningful improvement over the raw series, which showed strongly significant autocorrelations persisting beyond lag 20 in Section 1. However two bars — around lag 9 and lag 18 — marginally exceed the significance bounds. This suggests there may be some residual autocorrelation at those lags that the current ARIMA specification has not fully captured. A more complex ARIMA model might address this, though the practical benefit is likely modest given the overall irregular nature of this series.
+The histogram shows residuals that are broadly centred around zero and approximately bell-shaped, consistent with the assumption of normally distributed errors. However there is a slight right skew driven by the 2016 outlier, which produces a long upper tail extending beyond +50. This departure from normality is minor and localised to a single exceptional observation rather than reflecting a systematic model misspecification.
+Overall, the residual diagnostics suggest the STL-ARIMA model provides a reasonable but imperfect fit to the training data. The main concerns are the two significant ACF spikes and the slight non-normality caused by the 2016 outlier — neither of which is severe enough to invalidate the model, but both worth acknowledging when interpreting the forecasts in Section 6.
+
+## 6. Forecasts against the actual series
+
+```{r part2e-forecasts}
+fc %>%
+  autoplot(myseries %>% filter_index("2015" ~ .), level = c(80, 95)) +
+  labs(
+    title = "Figure 6: Forecasts from ETS and STL-ARIMA Models",
+    subtitle = "With 80% and 95% prediction intervals, actual data from 2015 onwards",
+    y = "$ Millions",
+    x = "Month"
+  )
+```
+Figure 6 plots the forecasts from both models alongside the actual data from January 2015 onwards. The pre-2020 portion shows the historical training data, while the shaded regions from January 2020 represent the 80% and 95% prediction intervals for each model.
+Both models project point forecasts of approximately $100–110 million from the start of the test period, reflecting the level around which the series oscillated during training. The STL-ARIMA forecast remains broadly flat throughout the forecast horizon, consistent with the near-stationary ARIMA(1,0,1) specification fitted to the seasonally adjusted component. The ETS forecast drifts slightly upward over time, driven by the positive additive trend component estimated from the training data — a trend that proves entirely misleading once the structural break occurs.
+The actual data tells a very different story. After a brief spike above both forecasts in early 2020, the series collapses sharply from around 2021 onwards, falling to approximately $30–40 million by 2024–2025. Both models completely fail to anticipate this decline, producing point forecasts that remain near $100 million while actual values fall to less than half that level. This confirms the conclusion from Section 4 — the structural break in the test period represents a regime change that no model trained purely on pre-2020 data could reasonably forecast.
+The prediction intervals reveal an important difference between the two models. The ETS intervals are extremely wide, with the 95% band stretching from near zero to above $300 million by the end of the forecast period. This is a consequence of the multiplicative error structure in ETS(M,A,M), which causes uncertainty to scale proportionally with the forecast level and grow rapidly over longer horizons. The STL-ARIMA intervals are considerably narrower and more symmetric, reflecting the additive error structure of the ARIMA component. While wider intervals increase the probability of capturing actual outcomes — and the actual values do fall within the ETS 95% band for much of the test period — intervals that span nearly $300 million provide little practical guidance for decision-making. The STL-ARIMA intervals, while missing the actual values in the later part of the sample, at least offer a more calibrated and interpretable range of uncertainty.
+Overall, Figure 6 illustrates the fundamental challenge of forecasting this series. The structural decline from 2021 onwards lies outside what either model considered a plausible outcome based on training data alone. This reinforces the importance of monitoring for structural breaks in practice and updating models as new data arrives rather than relying on forecasts generated from a fixed historical window.
